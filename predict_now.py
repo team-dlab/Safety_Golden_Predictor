@@ -61,21 +61,26 @@ def headers(key, extra=None):
     return h
 
 
-def check(r, what):
-    if not r.ok:
-        sys.exit(f"{what} 실패: HTTP {r.status_code}\n{r.text[:500]}")
+def call(method, url, what, **kwargs):
+    """일시적인 오류에 대비해 15초 간격으로 최대 3번 시도.
+    - HTTP 오류(예: 500 DB 시간 초과 57014)
+    - 연결·응답 시간 초과(requests ReadTimeout 등, 12/3 14:25 실패 원인 — 이전 버전은 이 경우 재시도 없이 종료)"""
+    for attempt in range(1, RETRIES + 1):
+        try:
+            r = requests.request(method, url, timeout=30, **kwargs)
+            if r.ok:
+                return r
+            msg = f"HTTP {r.status_code} {r.text[:120]}"
+        except requests.exceptions.RequestException as e:
+            msg = f"{type(e).__name__}: {str(e)[:120]}"
+        print(f"  {what} 실패 {attempt}/{RETRIES}: {msg}")
+        if attempt < RETRIES:
+            time.sleep(15)
+    sys.exit(f"{what} 실패: {RETRIES}번 시도 모두 실패")
 
 
 def get_json(url, key, params, what):
-    """일시적인 DB 시간 초과(HTTP 500, 57014)에 대비해 15초 간격으로 최대 3번 시도"""
-    for attempt in range(1, RETRIES + 1):
-        r = requests.get(f"{url}/rest/v1/er_snapshots", params=params, headers=headers(key), timeout=30)
-        if r.ok:
-            return r.json()
-        print(f"  {what} 실패 {attempt}/{RETRIES}: HTTP {r.status_code} {r.text[:120]}")
-        if attempt < RETRIES:
-            time.sleep(15)
-    check(r, what)
+    return call("GET", f"{url}/rest/v1/er_snapshots", what, params=params, headers=headers(key)).json()
 
 
 def fetch_snapshots(url, key):
@@ -175,16 +180,14 @@ def predict(now, base, info):
 def upsert(url, key, records):
     extra = {"Content-Type": "application/json", "Prefer": "resolution=merge-duplicates,return=minimal"}
     for i in range(0, len(records), 500):
-        r = requests.post(f"{url}/rest/v1/er_predictions", headers=headers(key, extra),
-                          data=json.dumps(records[i:i + 500]), timeout=30)
-        check(r, "er_predictions 저장")
+        call("POST", f"{url}/rest/v1/er_predictions", "er_predictions 저장",
+             headers=headers(key, extra), data=json.dumps(records[i:i + 500]))
 
 
 def cleanup(url, key):
     cutoff = (datetime.now(timezone.utc) - timedelta(days=KEEP_DAYS)).strftime("%Y-%m-%dT%H:%M:%SZ")
-    r = requests.delete(f"{url}/rest/v1/er_predictions", params={"target_time": f"lt.{cutoff}"},
-                        headers=headers(key, {"Prefer": "return=minimal"}), timeout=30)
-    check(r, "오래된 예측 삭제")
+    call("DELETE", f"{url}/rest/v1/er_predictions", "오래된 예측 삭제",
+         params={"target_time": f"lt.{cutoff}"}, headers=headers(key, {"Prefer": "return=minimal"}))
 
 
 def main():
